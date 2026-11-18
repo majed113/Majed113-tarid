@@ -1,4 +1,3 @@
-
 import os
 import json
 import time
@@ -7,11 +6,7 @@ import requests
 
 from datetime import datetime, timezone
 from telegram import Update
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    ContextTypes
-)
+from telegram.ext import Application, CommandHandler, ContextTypes
 
 # =====================================
 # SETTINGS
@@ -20,19 +15,20 @@ from telegram.ext import (
 API = "https://api.ourbit.com/api/v3"
 SYMBOLS = ["BTCUSDT", "ETHUSDT"]
 
+# Keep the original paper account size so old results remain comparable.
 START_BALANCE = 100.0
 RISK_PER_TRADE = 0.02
 MAX_DAILY_LOSS = 0.06
 MAX_POSITION_SIZE = 40.0
 MAX_OPEN_TRADES = 3
 
-FEE_RATE = 0.002
+FEE_RATE = 0.002          # Assumed fee per side; verify your actual Ourbit fee.
 MIN_TRADE_SIZE = 5.0
 SCAN_INTERVAL = 60
 
 STATE_FILE = "paper_state.json"
 
-# سفارش واقعی همیشه غیرفعال است
+# Real orders are deliberately not implemented/enabled.
 REAL_ORDERS_ENABLED = False
 
 
@@ -69,27 +65,30 @@ def load_state():
             saved = json.load(f)
 
         if not isinstance(saved, dict):
+            print("State file is not a JSON object; using defaults.")
             return default
 
-        # سازگاری با فایل ذخیره نسخه قبلی
+        # Add new keys without deleting or resetting existing trade data.
         for key, value in default.items():
             if key not in saved:
                 saved[key] = value
 
-        if not isinstance(saved["open_trades"], list):
+        if not isinstance(saved.get("open_trades"), list):
             saved["open_trades"] = []
-
-        if not isinstance(saved["history"], list):
+        if not isinstance(saved.get("history"), list):
             saved["history"] = []
-
-        if not isinstance(saved["last_entry_candle"], dict):
+        if not isinstance(saved.get("last_entry_candle"), dict):
             saved["last_entry_candle"] = {}
 
         return saved
 
     except Exception as error:
+        # Do not overwrite a potentially recoverable state file automatically.
         print("State load error:", error)
-        return default
+        raise RuntimeError(
+            "paper_state.json could not be read. Stop the deployment and "
+            "restore/check the state file before continuing."
+        ) from error
 
 
 def save_state(state):
@@ -111,7 +110,6 @@ def get_json(path, params=None):
         params=params,
         timeout=15
     )
-
     response.raise_for_status()
     return response.json()
 
@@ -141,22 +139,19 @@ def get_klines(symbol, interval, limit=100):
                 "close_time": int(item[6])
             }
 
-            # فقط کندل بسته شده
+            # Use closed candles only.
             if candle["close_time"] < now_ms:
                 candles.append(candle)
 
         except (ValueError, TypeError, IndexError):
             continue
 
+    candles.sort(key=lambda item: item["time"])
     return candles
 
 
 def get_price(symbol):
-    data = get_json(
-        "/ticker/price",
-        {"symbol": symbol}
-    )
-
+    data = get_json("/ticker/price", {"symbol": symbol})
     return float(data["price"])
 
 
@@ -184,24 +179,19 @@ def ema(values, period):
         return []
 
     result = []
-
     current = sum(values[:period]) / period
     result.append(current)
-
     multiplier = 2 / (period + 1)
 
     for value in values[period:]:
-        current = (
-            value * multiplier
-            + current * (1 - multiplier)
-        )
-
+        current = value * multiplier + current * (1 - multiplier)
         result.append(current)
 
     return result
 
 
 def calculate_rsi(values, period=14):
+    """Wilder RSI using the standard smoothed average gain/loss."""
     if len(values) < period + 1:
         return None
 
@@ -210,26 +200,20 @@ def calculate_rsi(values, period=14):
         for i in range(1, len(values))
     ]
 
-    recent = changes[-period:]
+    gains = [max(change, 0.0) for change in changes]
+    losses = [max(-change, 0.0) for change in changes]
 
-    gains = [
-        max(change, 0)
-        for change in recent
-    ]
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
 
-    losses = [
-        abs(min(change, 0))
-        for change in recent
-    ]
-
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
+    for i in range(period, len(changes)):
+        avg_gain = ((avg_gain * (period - 1)) + gains[i]) / period
+        avg_loss = ((avg_loss * (period - 1)) + losses[i]) / period
 
     if avg_loss == 0:
-        return 100.0
+        return 100.0 if avg_gain > 0 else 50.0
 
     rs = avg_gain / avg_loss
-
     return 100 - (100 / (1 + rs))
 
 
@@ -237,7 +221,7 @@ def calculate_atr(candles, period=14):
     if len(candles) < period + 1:
         return None
 
-    ranges = []
+    true_ranges = []
 
     for i in range(1, len(candles)):
         current = candles[i]
@@ -248,10 +232,14 @@ def calculate_atr(candles, period=14):
             abs(current["high"] - previous["close"]),
             abs(current["low"] - previous["close"])
         )
+        true_ranges.append(true_range)
 
-        ranges.append(true_range)
+    # Wilder smoothing for ATR.
+    atr_value = sum(true_ranges[:period]) / period
+    for value in true_ranges[period:]:
+        atr_value = ((atr_value * (period - 1)) + value) / period
 
-    return sum(ranges[-period:]) / period
+    return atr_value
 
 
 # =====================================
@@ -268,41 +256,41 @@ def analyze(snapshot):
 
     ema20_15 = ema(closes15, 20)
     ema50_15 = ema(closes15, 50)
-
     ema9_5 = ema(closes5, 9)
     ema21_5 = ema(closes5, 21)
 
     rsi = calculate_rsi(closes5)
     atr = calculate_atr(candles5)
 
-    if not all([ema20_15, ema50_15, ema9_5, ema21_5, atr]):
+    if not ema20_15 or not ema50_15 or not ema9_5 or not ema21_5:
+        return None
+    if rsi is None or atr is None or atr <= 0:
         return None
 
-    trend_up = ema20_15[-1] > ema50_15[-1]
+    # Require both trend direction and a rising short-term EMA structure.
+    trend_up = (
+        ema20_15[-1] > ema50_15[-1]
+        and closes15[-1] > ema20_15[-1]
+    )
 
     entry_confirmed = (
         ema9_5[-1] > ema21_5[-1]
         and closes5[-1] > ema9_5[-1]
-        and rsi is not None
-        and 50 <= rsi <= 68
+        and closes5[-1] > closes5[-2]
+        and 50 <= rsi <= 65
     )
 
     if not trend_up or not entry_confirmed:
         return None
 
-    stop_distance = max(
-        atr * 1.5,
-        price * 0.005
-    )
+    stop_distance = max(atr * 1.5, price * 0.005)
 
     if stop_distance / price > 0.03:
         return None
 
-    stop = price - stop_distance
-
     return {
         "price": price,
-        "stop": stop,
+        "stop": price - stop_distance,
         "rsi": rsi,
         "atr": atr,
         "candle_time": candles5[-1]["time"]
@@ -310,51 +298,55 @@ def analyze(snapshot):
 
 
 # =====================================
-# ACCOUNT
+# ACCOUNT / PERFORMANCE
 # =====================================
 
 def equity_value(state, prices):
-    equity = state["cash"]
+    equity = float(state["cash"])
 
     for trade in state["open_trades"]:
-        price = prices.get(
-            trade["symbol"],
-            trade["entry"]
-        )
-
+        price = prices.get(trade["symbol"], trade["entry"])
         equity += trade["remaining_qty"] * price
 
     return equity
 
 
+def floating_pnl(state, prices):
+    total = 0.0
+
+    for trade in state["open_trades"]:
+        price = prices.get(trade["symbol"], trade["entry"])
+        total += (
+            trade["remaining_qty"] * price
+            - trade["remaining_cost"]
+        )
+
+    return total
+
+
 def update_daily(state, prices):
     today = datetime.now(timezone.utc).date().isoformat()
-
     equity = equity_value(state, prices)
 
     if state["daily_date"] != today:
         state["daily_date"] = today
         state["daily_start_equity"] = equity
 
-    peak = max(state["peak_equity"], equity)
+    peak = max(float(state["peak_equity"]), equity)
     state["peak_equity"] = peak
 
     if peak > 0:
         drawdown = (peak - equity) / peak
-
         state["max_drawdown"] = max(
-            state["max_drawdown"],
+            float(state["max_drawdown"]),
             drawdown
         )
 
-    daily_loss = (
-        state["daily_start_equity"] - equity
-    )
-
+    daily_loss = float(state["daily_start_equity"]) - equity
     save_state(state)
 
     return daily_loss >= (
-        state["daily_start_equity"] * MAX_DAILY_LOSS
+        float(state["daily_start_equity"]) * MAX_DAILY_LOSS
     )
 
 
@@ -366,41 +358,35 @@ def open_trade(state, symbol, signal):
     if len(state["open_trades"]) >= MAX_OPEN_TRADES:
         return False
 
-    if any(
-        trade["symbol"] == symbol
-        for trade in state["open_trades"]
-    ):
+    if any(t["symbol"] == symbol for t in state["open_trades"]):
         return False
 
     candle_time = signal["candle_time"]
+    previous_entry = state["last_entry_candle"].get(symbol, 0)
 
-    previous_entry = state["last_entry_candle"].get(
-        symbol,
-        0
-    )
-
-    # جلوگیری از ورود تکراری روی یک کندل
     if candle_time <= previous_entry:
         return False
 
-    entry = signal["price"]
-    stop = signal["stop"]
-
+    entry = float(signal["price"])
+    stop = float(signal["stop"])
     stop_percent = (entry - stop) / entry
 
     if stop_percent <= 0:
         return False
 
-    risk_money = START_BALANCE * RISK_PER_TRADE
+    # Risk is based on current account equity, not the original balance.
+    current_equity = equity_value(state, {})
+    risk_money = current_equity * RISK_PER_TRADE
 
+    # Approximate round-trip fees in the risk sizing calculation.
     notional = min(
         MAX_POSITION_SIZE,
-        risk_money / stop_percent
+        risk_money / (stop_percent + (2 * FEE_RATE))
     )
 
     notional = min(
         notional,
-        state["cash"] / (1 + FEE_RATE)
+        float(state["cash"]) / (1 + FEE_RATE)
     )
 
     if notional < MIN_TRADE_SIZE:
@@ -411,6 +397,7 @@ def open_trade(state, symbol, signal):
 
     state["cash"] -= notional + entry_fee
 
+    risk_distance = entry - stop
     trade = {
         "symbol": symbol,
         "entry": entry,
@@ -419,9 +406,9 @@ def open_trade(state, symbol, signal):
         "original_qty": quantity,
         "remaining_qty": quantity,
         "remaining_cost": notional + entry_fee,
-        "target1": entry + (entry - stop),
-        "target2": entry + 2 * (entry - stop),
-        "target3": entry + 3 * (entry - stop),
+        "target1": entry + risk_distance,
+        "target2": entry + (2 * risk_distance),
+        "target3": entry + (3 * risk_distance),
         "targets_hit": [],
         "realized_pnl": 0.0,
         "opened_at": datetime.now(timezone.utc).isoformat(),
@@ -429,11 +416,8 @@ def open_trade(state, symbol, signal):
     }
 
     state["open_trades"].append(trade)
-
     state["last_entry_candle"][symbol] = candle_time
-
     save_state(state)
-
     return True
 
 
@@ -442,41 +426,43 @@ def open_trade(state, symbol, signal):
 # =====================================
 
 def close_quantity(state, trade, quantity, price, reason):
-    quantity = min(
-        quantity,
-        trade["remaining_qty"]
-    )
-
+    quantity = min(float(quantity), float(trade["remaining_qty"]))
     if quantity <= 0:
         return
 
-    fraction = quantity / trade["remaining_qty"]
+    old_remaining_qty = float(trade["remaining_qty"])
+    fraction = quantity / old_remaining_qty
+    allocated_cost = float(trade["remaining_cost"]) * fraction
 
-    allocated_cost = (
-        trade["remaining_cost"] * fraction
-    )
-
-    proceeds = quantity * price
+    proceeds = quantity * float(price)
     exit_fee = proceeds * FEE_RATE
-
     pnl = proceeds - exit_fee - allocated_cost
 
     state["cash"] += proceeds - exit_fee
     state["total_realized_pnl"] += pnl
 
-    trade["remaining_qty"] -= quantity
-    trade["remaining_cost"] -= allocated_cost
+    trade["remaining_qty"] = max(0.0, old_remaining_qty - quantity)
+    trade["remaining_cost"] = max(
+        0.0,
+        float(trade["remaining_cost"]) - allocated_cost
+    )
     trade["realized_pnl"] += pnl
 
     state["history"].append({
         "symbol": trade["symbol"],
+        "entry": trade["entry"],
         "reason": reason,
-        "price": price,
+        "quantity": quantity,
+        "price": float(price),
         "pnl": pnl,
         "time": datetime.now(timezone.utc).isoformat()
     })
 
+    # Keep the file bounded while retaining recent exit events.
+    state["history"] = state["history"][-500:]
+
     if trade["remaining_qty"] <= trade["original_qty"] * 0.000001:
+        trade["remaining_qty"] = 0.0
         state["closed_trades"] += 1
 
         if trade["realized_pnl"] > 0:
@@ -496,17 +482,16 @@ def close_quantity(state, trade, quantity, price, reason):
 def manage_trade(state, trade, snapshot):
     candle = snapshot["candles5"][-1]
 
-    # کندل ورود نباید برای حد سود یا ضرر بررسی شود
+    # Do not evaluate the candle in which the trade was opened.
     if candle["time"] <= trade.get("last_managed_candle", 0):
         return
 
     trade["last_managed_candle"] = candle["time"]
-
     low = candle["low"]
     high = candle["high"]
 
-    # در برخورد هم‌زمان با حد ضرر و هدف،
-    # خروج محافظه‌کارانه با حد ضرر انجام می‌شود.
+    # Conservative rule: if stop and any target are both inside the
+    # same candle range, assume the stop happened first.
     if low <= trade["stop"]:
         close_quantity(
             state,
@@ -515,7 +500,6 @@ def manage_trade(state, trade, snapshot):
             trade["stop"],
             "STOP LOSS"
         )
-
         return
 
     targets = [
@@ -524,42 +508,40 @@ def manage_trade(state, trade, snapshot):
         ("TP3", trade["target3"])
     ]
 
+    # At most ONE target can be credited per candle. OHLC candles do not
+    # reveal the order in which multiple targets were touched.
     for name, target in targets:
         if name in trade["targets_hit"]:
             continue
 
         if high >= target:
-            quantity = min(
-                trade["original_qty"] / 3,
-                trade["remaining_qty"]
-            )
-
-            close_quantity(
-                state,
-                trade,
-                quantity,
-                target,
-                name
-            )
-
-            trade["targets_hit"].append(name)
-
-            if name == "TP1" and trade in state["open_trades"]:
-                trade["stop"] = max(
-                    trade["stop"],
-                    trade["entry"]
+            if name == "TP3":
+                quantity = trade["remaining_qty"]
+            else:
+                quantity = min(
+                    trade["original_qty"] / 3,
+                    trade["remaining_qty"]
                 )
 
-            if name == "TP2" and trade in state["open_trades"]:
-                trade["stop"] = max(
-                    trade["stop"],
-                    trade["target1"]
-                )
+            close_quantity(state, trade, quantity, target, name)
 
-            save_state(state)
+            if trade in state["open_trades"]:
+                trade["targets_hit"].append(name)
 
-            if trade not in state["open_trades"]:
-                return
+                if name == "TP1":
+                    trade["stop"] = max(trade["stop"], trade["entry"])
+                elif name == "TP2":
+                    trade["stop"] = max(
+                        trade["stop"],
+                        trade["target1"]
+                    )
+
+                save_state(state)
+
+            return
+
+    # Persist the candle marker even if no stop/target was touched.
+    save_state(state)
 
 
 # =====================================
@@ -574,62 +556,35 @@ async def paper_engine(app):
             snapshots = {}
             prices = {}
 
-            # ابتدا دریافت اطلاعات بازار
             for symbol in SYMBOLS:
                 try:
-                    snapshot = await asyncio.to_thread(
-                        get_snapshot,
-                        symbol
-                    )
-
+                    snapshot = await asyncio.to_thread(get_snapshot, symbol)
                     snapshots[symbol] = snapshot
                     prices[symbol] = snapshot["price"]
-
                 except Exception as error:
-                    print(
-                        symbol,
-                        "market error:",
-                        error
-                    )
+                    print(symbol, "market error:", error)
 
-            # بعد از دریافت اطلاعات، وضعیت تازه خوانده می‌شود
             state = load_state()
 
-            # مدیریت معاملات باز
             for trade in state["open_trades"][:]:
                 snapshot = snapshots.get(trade["symbol"])
-
                 if snapshot:
-                    manage_trade(
-                        state,
-                        trade,
-                        snapshot
-                    )
+                    manage_trade(state, trade, snapshot)
 
-            daily_limit_reached = update_daily(
-                state,
-                prices
-            )
+            daily_limit_reached = update_daily(state, prices)
 
-            # فقط در صورت روشن بودن موتور،
-            # معاملات آزمایشی جدید باز می‌شوند.
             if state["paper_enabled"] and not daily_limit_reached:
-
                 for symbol, snapshot in snapshots.items():
                     signal = analyze(snapshot)
-
                     if signal:
-                        opened = open_trade(
-                            state,
-                            symbol,
-                            signal
-                        )
-
+                        opened = open_trade(state, symbol, signal)
                         if opened:
                             print(
                                 "Paper trade opened:",
                                 symbol,
-                                signal["price"]
+                                signal["price"],
+                                "RSI:",
+                                round(signal["rsi"], 2)
                             )
 
             save_state(state)
@@ -648,16 +603,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "سلام! 🤖\n"
         "Majed Crypto Trader آماده است.\n\n"
-        "حالت: Aggressive Paper Trading\n"
+        "حالت: Paper Trading\n"
         "بازار: Spot | صرافی: Ourbit\n\n"
         "/status - وضعیت\n"
-        "/balance - موجودی\n"
+        "/balance - موجودی و ارزش حساب\n"
         "/risk - تنظیمات ریسک\n"
         "/scan - بررسی بازار\n"
         "/paper_on - شروع معاملات آزمایشی\n"
         "/paper_off - توقف ورودهای جدید\n"
         "/trades - معاملات باز\n"
         "/report - گزارش عملکرد\n"
+        "/history - آخرین خروج‌ها\n"
         "/help - راهنما\n\n"
         "سفارش واقعی غیرفعال است."
     )
@@ -665,12 +621,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = load_state()
-
-    mode = (
-        "روشن ✅"
-        if state["paper_enabled"]
-        else "خاموش ⏸"
-    )
+    mode = "روشن ✅" if state["paper_enabled"] else "خاموش ⏸"
 
     await update.message.reply_text(
         f"وضعیت ربات: فعال ✅\n"
@@ -689,72 +640,56 @@ async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for trade in state["open_trades"]:
         try:
             prices[trade["symbol"]] = await asyncio.to_thread(
-                get_price,
-                trade["symbol"]
+                get_price, trade["symbol"]
             )
-
         except Exception:
             prices[trade["symbol"]] = trade["entry"]
 
     equity = equity_value(state, prices)
+    unrealized = floating_pnl(state, prices)
 
     await update.message.reply_text(
         f"موجودی نقدی: {state['cash']:.2f} USDT\n"
         f"ارزش کل حساب: {equity:.2f} USDT\n"
-        f"سود و زیان کل حساب: "
-        f"{equity - START_BALANCE:+.2f} USDT"
+        f"سود و زیان تحقق‌یافته: "
+        f"{state['total_realized_pnl']:+.2f} USDT\n"
+        f"سود و زیان شناور: {unrealized:+.2f} USDT\n"
+        f"سفارش واقعی: غیرفعال"
     )
 
 
 async def risk(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "تنظیمات حالت تهاجمی 🔥\n\n"
-        "ریسک هر معامله: 2٪\n"
-        "حداکثر ضرر روزانه: 6٪\n"
-        "حداکثر حجم هر معامله: 40 USDT\n"
-        "حداکثر معاملات هم‌زمان: 3\n"
+        "تنظیمات Paper Trading\n\n"
+        f"ریسک هر معامله: {RISK_PER_TRADE * 100:.1f}% از ارزش فعلی حساب\n"
+        f"حداکثر ضرر روزانه: {MAX_DAILY_LOSS * 100:.1f}%\n"
+        f"حداکثر حجم هر معامله: {MAX_POSITION_SIZE:.2f} USDT\n"
+        f"حداقل حجم معامله: {MIN_TRADE_SIZE:.2f} USDT\n"
+        f"حداکثر معاملات هم‌زمان: {MAX_OPEN_TRADES}\n"
+        f"کارمزد فرضی هر سمت: {FEE_RATE * 100:.2f}%\n"
         "اهرم: صفر\n"
-        "حد ضرر: الزامی\n"
-        "حد سود: سه مرحله‌ای\n"
-        "کارمزد فرضی: 0.2٪ در هر سمت\n"
-        "حالت: Paper Trading\n"
         "سفارش واقعی: غیرفعال"
     )
 
 
 async def scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = await update.message.reply_text(
-        "🔎 در حال بررسی بازار..."
-    )
+    message = await update.message.reply_text("🔎 در حال بررسی بازار...")
 
     try:
         result = "📊 بازار Ourbit\n\n"
-
         for symbol in SYMBOLS:
-            price = await asyncio.to_thread(
-                get_price,
-                symbol
-            )
-
-            result += (
-                f"{symbol}: {price:.8g} USDT\n"
-            )
+            price = await asyncio.to_thread(get_price, symbol)
+            result += f"{symbol}: {price:.8g} USDT\n"
 
         await message.edit_text(result)
-
     except Exception as error:
         print("Scan error:", error)
-
-        await message.edit_text(
-            "خطا در دریافت قیمت بازار."
-        )
+        await message.edit_text("خطا در دریافت قیمت بازار.")
 
 
 async def paper_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = load_state()
-
     state["paper_enabled"] = True
-
     save_state(state)
 
     await update.message.reply_text(
@@ -766,9 +701,7 @@ async def paper_on(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def paper_off(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = load_state()
-
     state["paper_enabled"] = False
-
     save_state(state)
 
     await update.message.reply_text(
@@ -793,12 +726,15 @@ async def trades(update: Update, context: ContextTypes.DEFAULT_TYPE):
         result += (
             f"{trade['symbol']}\n"
             f"ورود: {trade['entry']:.8g}\n"
-            f"حد ضرر: {trade['stop']:.8g}\n"
+            f"حد ضرر فعلی: {trade['stop']:.8g}\n"
             f"هدف اول: {trade['target1']:.8g}\n"
             f"هدف دوم: {trade['target2']:.8g}\n"
             f"هدف سوم: {trade['target3']:.8g}\n"
-            f"حجم باقی‌مانده: "
-            f"{trade['remaining_qty']:.8g}\n\n"
+            f"اهداف ثبت‌شده: "
+            f"{', '.join(trade.get('targets_hit', [])) or 'هیچ‌کدام'}\n"
+            f"حجم باقی‌مانده: {trade['remaining_qty']:.8g}\n"
+            f"سود و زیان تحقق‌یافته این معامله: "
+            f"{trade.get('realized_pnl', 0.0):+.4f} USDT\n\n"
         )
 
     await update.message.reply_text(result)
@@ -806,25 +742,59 @@ async def trades(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = load_state()
+    prices = {}
 
-    win_rate = (
-        state["wins"] / state["closed_trades"] * 100
-        if state["closed_trades"] > 0
-        else 0
-    )
+    for trade in state["open_trades"]:
+        try:
+            prices[trade["symbol"]] = await asyncio.to_thread(
+                get_price, trade["symbol"]
+            )
+        except Exception:
+            prices[trade["symbol"]] = trade["entry"]
+
+    closed = int(state["closed_trades"])
+    wins = int(state["wins"])
+    win_rate = wins / closed * 100 if closed else 0.0
+    equity = equity_value(state, prices)
+    unrealized = floating_pnl(state, prices)
 
     await update.message.reply_text(
         "📊 گزارش عملکرد آزمایشی\n\n"
-        f"معاملات بسته‌شده: {state['closed_trades']}\n"
-        f"معاملات سودده: {state['wins']}\n"
+        f"معاملات بسته‌شده: {closed}\n"
+        f"معاملات سودده: {wins}\n"
         f"معاملات زیان‌ده: {state['losses']}\n"
-        f"درصد برد: {win_rate:.1f}%\n"
+        f"درصد برد معاملات بسته‌شده: {win_rate:.1f}%\n"
         f"سود و زیان تحقق‌یافته: "
         f"{state['total_realized_pnl']:+.2f} USDT\n"
+        f"سود و زیان شناور: {unrealized:+.2f} USDT\n"
+        f"ارزش فعلی حساب: {equity:.2f} USDT\n"
         f"بیشترین افت سرمایه ثبت‌شده: "
         f"{state['max_drawdown'] * 100:.2f}%\n"
-        f"معاملات باز: {len(state['open_trades'])}"
+        f"معاملات باز: {len(state['open_trades'])}\n"
+        "سفارش واقعی: غیرفعال"
     )
+
+
+async def history(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    state = load_state()
+    events = state.get("history", [])[-10:]
+
+    if not events:
+        await update.message.reply_text("هنوز رویداد خروجی در تاریخچه ثبت نشده است.")
+        return
+
+    result = "🧾 آخرین خروج‌های ثبت‌شده\n\n"
+
+    for item in reversed(events):
+        result += (
+            f"{item.get('symbol', '?')} | {item.get('reason', '?')}\n"
+            f"قیمت خروج: {float(item.get('price', 0)):.8g}\n"
+            f"حجم: {float(item.get('quantity', 0)):.8g}\n"
+            f"سود/زیان: {float(item.get('pnl', 0)):+.4f} USDT\n"
+            f"زمان: {item.get('time', '-')}\n\n"
+        )
+
+    await update.message.reply_text(result)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -837,7 +807,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/paper_on - شروع معاملات آزمایشی\n"
         "/paper_off - توقف ورود جدید\n"
         "/trades - معاملات باز\n"
-        "/report - گزارش عملکرد"
+        "/report - گزارش عملکرد\n"
+        "/history - آخرین خروج‌ها"
     )
 
 
@@ -851,11 +822,8 @@ async def post_init(app):
 
 def main():
     token = os.getenv("TELEGRAM_BOT_TOKEN")
-
     if not token:
-        raise RuntimeError(
-            "TELEGRAM_BOT_TOKEN is missing"
-        )
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing")
 
     app = (
         Application.builder()
@@ -873,10 +841,10 @@ def main():
     app.add_handler(CommandHandler("paper_off", paper_off))
     app.add_handler(CommandHandler("trades", trades))
     app.add_handler(CommandHandler("report", report))
+    app.add_handler(CommandHandler("history", history))
     app.add_handler(CommandHandler("help", help_command))
 
     print("Majed Crypto Trader started")
-
     app.run_polling()
 
 
