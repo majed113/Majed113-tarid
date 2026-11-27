@@ -529,7 +529,20 @@ def manage_trade(state, trade, snapshot):
                 trade["targets_hit"].append(name)
 
                 if name == "TP1":
-                    trade["stop"] = max(trade["stop"], trade["entry"])
+                    # Move the stop above entry enough to cover the
+                    # remaining position's allocated cost and exit fee.
+                    qty_left = float(trade["remaining_qty"])
+                    cost_left = float(trade["remaining_cost"])
+
+                    if qty_left > 0 and 0 <= FEE_RATE < 1:
+                        fee_adjusted_break_even = (
+                            cost_left / (qty_left * (1 - FEE_RATE))
+                        )
+                        trade["stop"] = max(
+                            float(trade["stop"]),
+                            fee_adjusted_break_even
+                        )
+
                 elif name == "TP2":
                     trade["stop"] = max(
                         trade["stop"],
